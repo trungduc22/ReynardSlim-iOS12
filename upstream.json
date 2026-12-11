@@ -1,0 +1,10 @@
+{
+  "upstream_repo": "MCPEngu/reynard-browser-ios12",
+  "upstream_commit": "8b58b8c5ab9784ef75dd22e2f2e87e3197db2227",
+  "upstream_run_id": 46441994827,
+  "upstream_artifact_id": 15391400375,
+  "mirror_tag": "upstream-0.23.1",
+  "asset_name": "Reynard-0.23.1-iOS12-upstream.deb",
+  "sha256": "cf707dbc3fd9c99d71d209204768665abbc5464605a512abddd7417d153575b0",
+  "size_bytes": 131475732
+}

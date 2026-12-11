@@ -1,0 +1,135 @@
+name: Build & Release Reynard Slim
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Debian/App version string (default: 0.23.1-slim2)'
+        required: false
+        default: '0.23.1-slim2'
+
+permissions:
+  contents: write
+
+jobs:
+  build-deb:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Resolve version and upstream mirror metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${{ inputs.version }}"
+            VERSION="${VERSION:-0.23.1-slim2}"
+          fi
+          MIRROR_TAG="$(python3 -c "import json; print(json.load(open('upstream.json'))['mirror_tag'])")"
+          ASSET_NAME="$(python3 -c "import json; print(json.load(open('upstream.json'))['asset_name'])")"
+          UPSTREAM_SHA256="$(python3 -c "import json; print(json.load(open('upstream.json'))['sha256'])")"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "mirror_tag=${MIRROR_TAG}" >> "$GITHUB_OUTPUT"
+          echo "asset_name=${ASSET_NAME}" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha256=${UPSTREAM_SHA256}" >> "$GITHUB_OUTPUT"
+
+      - name: Download and verify mirrored upstream .deb
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p upstream
+          gh release download "${{ steps.meta.outputs.mirror_tag }}" \
+            -R "${{ github.repository }}" \
+            -p "${{ steps.meta.outputs.asset_name }}" \
+            -D upstream
+          echo "${{ steps.meta.outputs.upstream_sha256 }}  upstream/${{ steps.meta.outputs.asset_name }}" | sha256sum -c -
+
+      - name: Build Reynard Slim .deb (xz compression for iOS 12 compatibility)
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          python3 build_reynard_slim.py \
+            --upstream-deb "upstream/${{ steps.meta.outputs.asset_name }}" \
+            --out-deb "dist/Reynard-Slim-${{ steps.meta.outputs.version }}-iOS12.deb" \
+            --version "${{ steps.meta.outputs.version }}" \
+            --compression xz
+
+      - name: Verify iOS 12 dpkg compatibility & metadata
+        run: |
+          set -euo pipefail
+          DEB="dist/Reynard-Slim-${{ steps.meta.outputs.version }}-iOS12.deb"
+          MEMBERS="$(ar t "$DEB")"
+          echo "$MEMBERS"
+          if echo "$MEMBERS" | grep -q '\.zst$'; then
+            echo "ERROR: .zst archive member is unsupported by iOS 12 dpkg" >&2
+            exit 1
+          fi
+          INFO="$(dpkg-deb -I "$DEB")"
+          echo "$INFO"
+          echo "$INFO" | grep -q "Package: com.mcpengu1.reynard"
+          echo "$INFO" | grep -q "Version: ${{ steps.meta.outputs.version }}"
+          echo "$INFO" | grep -q "Architecture: iphoneos-arm"
+          echo "$INFO" | grep -q "Conflicts: moe.bemly.reynard"
+          echo "$INFO" | grep -q "Replaces: moe.bemly.reynard"
+          (cd dist && sha256sum "Reynard-Slim-${{ steps.meta.outputs.version }}-iOS12.deb" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: reynard-slim-${{ steps.meta.outputs.version }}
+          path: |
+            dist/Reynard-Slim-${{ steps.meta.outputs.version }}-iOS12.deb
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.meta.outputs.version }}"
+          TAG="${{ github.ref_name }}"
+          DEB="dist/Reynard-Slim-${VERSION}-iOS12.deb"
+          NOTES_FILE="$(mktemp)"
+          cat > "$NOTES_FILE" <<EOF
+          ## Reynard Slim ${VERSION} (iOS 12 · 1 GB RAM)
+
+          Bản đóng gói tối ưu mượt gõ phím 60 Hz và ổn định RAM cho iPhone 1 GB RAM (iOS 12 rootful), dựa trên \`MCPEngu/reynard-browser-ios12\` (\`8b58b8c\`).
+
+          ### Thay đổi chính
+          - **Mượt gõ phím cho Gemini / ChatGPT:** \`content.notify.interval = 16666\` (60 Hz), \`ui.caretBlinkTime = 0\`, \`ui.prefersReducedMotion = 1\`, tắt spellcheck/performance observers, nới ngưỡng SpiderMonkey GC (\`high_water_mark = 64\`, \`nursery.max_kb = 8192\`, RAM cache \`24 MB\`).
+          - **Video phần cứng:** Ép giải mã H.264 phần cứng VideoToolbox (tắt VP9/AV1 mềm tốn CPU).
+          - **Giảm bloat cho 1 GB RAM:** Tắt WebGL/WebGPU/WebRTC/WebVR/WebMIDI/ServiceWorkers/PDF.js/ML/Telemetry/SafeBrowsing; gỡ \`OpenIn.appex\` và 113 ngôn ngữ thừa (giữ \`Base/en/en-US/vi.lproj\`).
+          - **Giữ nguyên tính năng cốt lõi:** SpiderMonkey JIT (\`reynard_ptrace_jit\`), FFmpeg fallback, và \`Reynard Helper.appex\` (uBlock Origin / WebExtensions).
+          - **Tương thích Cydia/Sileo iOS 12:** Đóng gói \`dpkg-deb -Zxz\` (không dùng \`zstd\`), \`minos=12.0.0\`, thay thế tự động \`moe.bemly.reynard\`.
+
+          ### SHA-256
+          \`\`\`
+          $(cat dist/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DEB" dist/SHA256SUMS.txt --clobber -R "${{ github.repository }}"
+            gh release edit "$TAG" --latest --prerelease=false --title "Reynard Slim ${VERSION} (iOS 12)" --notes-file "$NOTES_FILE" -R "${{ github.repository }}"
+          else
+            gh release create "$TAG" "$DEB" dist/SHA256SUMS.txt --latest --title "Reynard Slim ${VERSION} (iOS 12)" --notes-file "$NOTES_FILE" -R "${{ github.repository }}"
+          fi
