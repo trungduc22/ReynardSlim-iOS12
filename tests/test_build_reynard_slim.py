@@ -11,6 +11,7 @@ import build_reynard_slim as brs
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PREFS_PATH = REPO_ROOT / "prefs" / "zz-reynard-slim-1gb.js"
+ULTRALITE_PREFS_PATH = REPO_ROOT / "prefs" / "zz-reynard-ultralite-1gb.js"
 
 
 def _build_synthetic_macho64(
@@ -22,10 +23,8 @@ def _build_synthetic_macho64(
     minos_u32 = (minos[0] << 16) | (minos[1] << 8) | minos[2]
     sdk_u32 = (sdk[0] << 16) | (sdk[1] << 8) | sdk[2]
 
-    # LC_BUILD_VERSION: cmd(I), cmdsize(I), platform(I), minos(I), sdk(I), ntools(I) = 24 bytes
     lc_build = struct.pack("<6I", brs.LC_BUILD_VERSION, 24, 2, minos_u32, sdk_u32, 0)
 
-    # LC_LOAD_DYLIB: cmd(I), cmdsize(I), str_offset(I), timestamp(I), current_ver(I), compat_ver(I) + str
     name_bytes = dylib.encode("utf-8") + b"\x00"
     raw_len = 24 + len(name_bytes)
     cmdsize = (raw_len + 7) & ~7
@@ -51,6 +50,14 @@ class BuildReynardSlimTests(unittest.TestCase):
         self.assertEqual(prefs["javascript.options.mem.nursery.max_kb"], "8192")
         self.assertEqual(prefs["browser.cache.memory.capacity"], "24576")
 
+    def test_parse_ultralite_prefs_overrides(self):
+        prefs = brs.parse_prefs(ULTRALITE_PREFS_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(prefs["extensions.webextensions.remote"], "false")
+        self.assertEqual(prefs["gfx.webrender.compositor.surface-pool-size"], "4")
+        self.assertEqual(prefs["gfx.canvas.accelerated.cache-size"], "4")
+        self.assertEqual(prefs["gfx.canvas.accelerated.cache-items"], "256")
+        self.assertEqual(prefs["dom.workers.maxPerDomain"], "2")
+
     def test_patch_mobile_js_overrides_upstream_values(self):
         upstream_mobile = "\n".join(
             [
@@ -71,59 +78,124 @@ class BuildReynardSlimTests(unittest.TestCase):
         self.assertIn('pref("browser.cache.memory.capacity", 24576);', patched)
         self.assertIn('pref("extensions.webextensions.remote", true);', patched)
 
-    def test_update_code_resources_updates_hashes(self):
+    def test_strip_geckoview_bloat_manifest_and_code_resources(self):
         with tempfile.TemporaryDirectory() as tmp:
             fw_root = Path(tmp) / "GeckoView.framework"
-            pref_dir = fw_root / "Frameworks" / "defaults" / "pref"
-            sig_dir = fw_root / "_CodeSignature"
-            pref_dir.mkdir(parents=True)
-            sig_dir.mkdir(parents=True)
+            fw_inner = fw_root / "Frameworks"
+            (fw_inner / "chrome" / "pdfjs").mkdir(parents=True)
+            (fw_inner / "chrome" / "pdfjs" / "pdf.mjs").write_bytes(b"pdf")
+            (fw_inner / "chrome" / "devtools").mkdir(parents=True)
+            (fw_inner / "chrome" / "devtools" / "dt.js").write_bytes(b"dt")
+            (fw_inner / "chrome" / "remote").mkdir(parents=True)
+            (fw_inner / "chrome" / "remote" / "rm.js").write_bytes(b"rm")
+            (fw_inner / "hyphenation").mkdir(parents=True)
+            (fw_inner / "hyphenation" / "hyph_hu.hyf").write_bytes(b"hyf")
+            (fw_inner / "modules" / "translations").mkdir(parents=True)
+            (fw_inner / "modules" / "translations" / "cld.js").write_bytes(b"tr")
+            (fw_inner / "dictionaries").mkdir(parents=True)
+            (fw_inner / "dictionaries" / "en-US.dic").write_bytes(b"dic")
+            (fw_inner / "actors").mkdir(parents=True)
+            (fw_inner / "actors" / "TranslationsParent.sys.mjs").write_bytes(b"tp")
+            (fw_inner / "chrome" / "pdfjs.manifest").write_text("resource pdf.js pdfjs/\n", encoding="utf-8")
+            (fw_inner / "components").mkdir(parents=True)
+            (fw_inner / "components" / "Push.manifest").write_text("push\n", encoding="utf-8")
+            (fw_inner / "defaults" / "pref").mkdir(parents=True)
+            (fw_inner / "chrome" / "geckoview.manifest").write_text("content geckoview geckoview/\n", encoding="utf-8")
 
-            mobile_file = pref_dir / "mobile.js"
-            slim_file = pref_dir / "zz-reynard-slim-1gb.js"
+            chrome_manifest = fw_inner / "chrome.manifest"
+            chrome_manifest.write_text(
+                "manifest chrome/pdfjs.manifest\n"
+                "manifest chrome/devtools.manifest\n"
+                "manifest chrome/geckoview.manifest\n"
+                "manifest components/Push.manifest\n"
+                "resource default-theme file:default-theme/\n",
+                encoding="utf-8",
+            )
+
+            mobile_file = fw_inner / "defaults" / "pref" / "mobile.js"
+            slim_file = fw_inner / "defaults" / "pref" / "zz-reynard-slim-1gb.js"
             mobile_bytes = b'pref("content.notify.interval", 16666);\n'
             slim_bytes = b'pref("webgl.disabled", true);\n'
             mobile_file.write_bytes(mobile_bytes)
             slim_file.write_bytes(slim_bytes)
 
+            sig_dir = fw_root / "_CodeSignature"
+            sig_dir.mkdir(parents=True)
             cr_path = sig_dir / "CodeResources"
             with open(cr_path, "wb") as f:
                 plistlib.dump(
                     {
-                        "files": {"Frameworks/defaults/pref/mobile.js": b"old"},
-                        "files2": {"Frameworks/defaults/pref/mobile.js": {"hash": b"old", "hash2": b"old2"}},
+                        "files": {
+                            "Frameworks/chrome/pdfjs/pdf.mjs": b"dead",
+                            "Frameworks/hyphenation/hyph_hu.hyf": b"dead",
+                            "Frameworks/actors/TranslationsParent.sys.mjs": b"dead",
+                            "Frameworks/chrome.manifest": b"old",
+                            "Frameworks/defaults/pref/mobile.js": b"old",
+                        },
+                        "files2": {
+                            "Frameworks/chrome/pdfjs/pdf.mjs": {"hash": b"d", "hash2": b"d2"},
+                            "Frameworks/dictionaries/en-US.dic": {"hash": b"d", "hash2": b"d2"},
+                            "Frameworks/chrome.manifest": {"hash": b"old", "hash2": b"old2"},
+                            "Frameworks/defaults/pref/mobile.js": {"hash": b"old", "hash2": b"old2"},
+                        },
                     },
                     f,
                 )
+
+            removed = brs.strip_geckoview_bloat(str(fw_root))
+            pruned_count = brs.sanitize_chrome_manifest(str(chrome_manifest))
+            self.assertEqual(pruned_count, 3)
+            manifest_text = chrome_manifest.read_text(encoding="utf-8")
+            self.assertNotIn("pdfjs.manifest", manifest_text)
+            self.assertNotIn("Push.manifest", manifest_text)
+            self.assertIn("manifest chrome/geckoview.manifest", manifest_text)
+            self.assertTrue((fw_inner / "chrome" / "geckoview.manifest").is_file())
 
             brs.update_code_resources(
                 str(cr_path),
                 str(fw_root),
                 [
+                    "Frameworks/chrome.manifest",
                     "Frameworks/defaults/pref/mobile.js",
                     "Frameworks/defaults/pref/zz-reynard-slim-1gb.js",
                 ],
+                removed_prefixes=removed,
             )
 
             with open(cr_path, "rb") as f:
                 cr = plistlib.load(f)
 
+            self.assertNotIn("Frameworks/chrome/pdfjs/pdf.mjs", cr["files"])
+            self.assertNotIn("Frameworks/hyphenation/hyph_hu.hyf", cr["files"])
+            self.assertNotIn("Frameworks/actors/TranslationsParent.sys.mjs", cr["files"])
+            self.assertNotIn("Frameworks/dictionaries/en-US.dic", cr["files2"])
             self.assertEqual(
-                cr["files"]["Frameworks/defaults/pref/mobile.js"],
-                hashlib.sha1(mobile_bytes).digest(),
+                cr["files"]["Frameworks/chrome.manifest"],
+                hashlib.sha1(chrome_manifest.read_bytes()).digest(),
             )
             self.assertEqual(
                 cr["files2"]["Frameworks/defaults/pref/mobile.js"]["hash2"],
                 hashlib.sha256(mobile_bytes).digest(),
             )
             self.assertEqual(
-                cr["files"]["Frameworks/defaults/pref/zz-reynard-slim-1gb.js"],
-                hashlib.sha1(slim_bytes).digest(),
-            )
-            self.assertEqual(
                 cr["files2"]["Frameworks/defaults/pref/zz-reynard-slim-1gb.js"]["hash2"],
                 hashlib.sha256(slim_bytes).digest(),
             )
+
+    def test_write_control_file_variants(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            smooth_ctrl = Path(tmp) / "control.smooth"
+            ultra_ctrl = Path(tmp) / "control.ultra"
+            brs.write_control_file(str(smooth_ctrl), version="0.23.1-slim3", variant="smooth")
+            brs.write_control_file(str(ultra_ctrl), version="0.23.1-slim3", variant="ultralite")
+
+            s_txt = smooth_ctrl.read_text(encoding="utf-8")
+            u_txt = ultra_ctrl.read_text(encoding="utf-8")
+            self.assertIn("Package: com.mcpengu1.reynard\n", s_txt)
+            self.assertIn("com.trungduc22.reynard.ultralite", s_txt)
+            self.assertIn("Package: com.trungduc22.reynard.ultralite\n", u_txt)
+            self.assertIn("Name: Reynard UltraLite\n", u_txt)
+            self.assertIn("Conflicts: com.mcpengu1.reynard, moe.bemly.reynard\n", u_txt)
 
     def test_strip_bundle_bloat_keeps_helper_and_core_lproj(self):
         with tempfile.TemporaryDirectory() as tmp:

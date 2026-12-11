@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a smoothness-tuned, 1 GB RAM Reynard Slim .deb for iOS 12 jailbroken devices."""
+"""Build a smoothness-tuned, 1 GB RAM Reynard Slim/UltraLite .deb for iOS 12 jailbroken devices."""
 
 import argparse
 import hashlib
@@ -15,6 +15,62 @@ from typing import Dict, Iterable, List, Optional, Tuple
 
 KEEP_LPROJ_DEFAULT = {"Base.lproj", "en.lproj", "en-US.lproj", "vi.lproj"}
 PREF_LINE_RE = re.compile(r'^\s*pref\(\s*"([^"]+)"\s*,\s*(.+?)\s*\)\s*;\s*$')
+
+GECKOVIEW_BLOAT_DIRS = (
+    "chrome/pdfjs",
+    "chrome/devtools",
+    "chrome/devtools-startup",
+    "chrome/remote",
+    "hyphenation",
+    "modules/translations",
+    "dictionaries",
+)
+
+GECKOVIEW_BLOAT_FILES = (
+    "chrome/pdfjs.manifest",
+    "chrome/devtools.manifest",
+    "chrome/devtools-startup.manifest",
+    "chrome/remote.manifest",
+    "actors/TranslationsParent.sys.mjs",
+    "components/Push.manifest",
+    "components/TelemetryStartup.manifest",
+    "components/ProfileComponents.manifest",
+)
+
+REMOVED_MANIFEST_REFS = {
+    "chrome/pdfjs.manifest",
+    "chrome/devtools.manifest",
+    "chrome/devtools-startup.manifest",
+    "chrome/remote.manifest",
+    "components/Push.manifest",
+    "components/TelemetryStartup.manifest",
+    "components/ProfileComponents.manifest",
+}
+
+VARIANT_DEFAULTS = {
+    "smooth": {
+        "package_id": "com.mcpengu1.reynard",
+        "display_name": "Reynard Slim",
+        "conflicts": "moe.bemly.reynard, com.trungduc22.reynard.ultralite",
+        "replaces": "moe.bemly.reynard, com.trungduc22.reynard.ultralite",
+        "description": (
+            "Reynard 0.23.1 iOS 12 Slim build tuned for smooth typing & 1 GB RAM stability "
+            "(20MB GeckoView bloat removed; WebGL/WebGPU/WebRTC/ServiceWorkers/PDF.js/ML/Telemetry/VP9 disabled; "
+            "60Hz input, reduced motion, SpiderMonkey JIT + HW H.264 + uBlock kept)."
+        ),
+    },
+    "ultralite": {
+        "package_id": "com.trungduc22.reynard.ultralite",
+        "display_name": "Reynard UltraLite",
+        "conflicts": "com.mcpengu1.reynard, moe.bemly.reynard",
+        "replaces": "com.mcpengu1.reynard, moe.bemly.reynard",
+        "description": (
+            "Reynard 0.23.1 iOS 12 UltraLite build for 1 GB RAM devices using DNS/hosts ad-blocking "
+            "(20MB GeckoView bloat removed; remote WebExtensions process disabled; WebRender/Canvas/Workers capped; "
+            "60Hz input, reduced motion, SpiderMonkey JIT + HW H.264 kept)."
+        ),
+    },
+}
 
 LC_LOAD_DYLIB = 0x0000000C
 LC_LOAD_WEAK_DYLIB = 0x80000018
@@ -58,17 +114,67 @@ def patch_mobile_js(mobile_text: str, overrides: Dict[str, str]) -> str:
     return "".join(out_lines)
 
 
+def strip_geckoview_bloat(gecko_fw_dir: str) -> List[str]:
+    """Remove unused desktop/disabled subtrees from GeckoView.framework/Frameworks/."""
+    fw_frameworks = os.path.join(gecko_fw_dir, "Frameworks")
+    removed_rel: List[str] = []
+
+    for rel_dir in GECKOVIEW_BLOAT_DIRS:
+        target = os.path.join(fw_frameworks, *rel_dir.split("/"))
+        if os.path.isdir(target):
+            shutil.rmtree(target)
+            removed_rel.append(f"Frameworks/{rel_dir}")
+
+    for rel_file in GECKOVIEW_BLOAT_FILES:
+        target = os.path.join(fw_frameworks, *rel_file.split("/"))
+        if os.path.isfile(target):
+            os.remove(target)
+            removed_rel.append(f"Frameworks/{rel_file}")
+
+    return removed_rel
+
+
+def sanitize_chrome_manifest(manifest_path: str) -> int:
+    """Remove manifest references pointing to stripped GeckoView manifests."""
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        lines = f.readlines()
+
+    kept: List[str] = []
+    removed_count = 0
+    for line in lines:
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[0] == "manifest" and parts[1] in REMOVED_MANIFEST_REFS:
+            removed_count += 1
+            continue
+        kept.append(line)
+
+    with open(manifest_path, "w", encoding="utf-8", newline="\n") as f:
+        f.writelines(kept)
+    return removed_count
+
+
 def update_code_resources(
     code_resources_path: str,
     framework_root: str,
     updated_rel_paths: Iterable[str],
+    removed_prefixes: Iterable[str] = (),
 ) -> None:
-    """Recalculate SHA-1 and SHA-256 digests in GeckoView _CodeSignature/CodeResources."""
+    """Prune deleted entries and recalculate SHA-1/SHA-256 digests in CodeResources."""
     with open(code_resources_path, "rb") as f:
         cr = plistlib.load(f)
 
     files = cr.setdefault("files", {})
     files2 = cr.setdefault("files2", {})
+
+    norm_removed = [p.replace("\\", "/").rstrip("/") for p in removed_prefixes]
+    if norm_removed:
+        def _is_removed(key: str) -> bool:
+            return any(key == pref or key.startswith(pref + "/") for pref in norm_removed)
+
+        for key in [k for k in files if _is_removed(k)]:
+            del files[key]
+        for key in [k for k in files2 if _is_removed(k)]:
+            del files2[key]
 
     for rel_path in updated_rel_paths:
         norm_rel = rel_path.replace("\\", "/")
@@ -132,7 +238,11 @@ def sanitize_postinst(postinst_path: str) -> None:
     os.chmod(postinst_path, 0o755)
 
 
-def update_app_info_plist(plist_path: str, version: str) -> None:
+def update_app_info_plist(
+    plist_path: str,
+    version: str,
+    display_name: str = "Reynard Slim",
+) -> None:
     """Update Reynard.app Info.plist display name and version while verifying ID/minOS."""
     with open(plist_path, "rb") as f:
         pl = plistlib.load(f)
@@ -144,31 +254,45 @@ def update_app_info_plist(plist_path: str, version: str) -> None:
     if min_os != "12.0":
         raise ValueError(f"Unexpected MinimumOSVersion: {min_os!r}")
 
-    pl["CFBundleDisplayName"] = "Reynard Slim"
+    pl["CFBundleDisplayName"] = display_name
     pl["CFBundleShortVersionString"] = version
 
     with open(plist_path, "wb") as f:
         plistlib.dump(pl, f, sort_keys=False)
 
 
-def write_control_file(control_path: str, version: str) -> None:
-    """Write DEBIAN/control metadata for com.mcpengu1.reynard Slim package."""
+def write_control_file(
+    control_path: str,
+    version: str,
+    variant: str = "smooth",
+    package_id: Optional[str] = None,
+    display_name: Optional[str] = None,
+) -> None:
+    """Write DEBIAN/control metadata for Smooth or UltraLite Reynard package."""
+    if variant not in VARIANT_DEFAULTS:
+        raise ValueError(f"Unsupported variant {variant!r}; expected one of {list(VARIANT_DEFAULTS)}")
+
+    defaults = VARIANT_DEFAULTS[variant]
+    pkg = package_id or defaults["package_id"]
+    name = display_name or defaults["display_name"]
+    conflicts = defaults["conflicts"]
+    replaces = defaults["replaces"]
+    desc = defaults["description"]
+
     content = (
-        "Package: com.mcpengu1.reynard\n"
-        "Name: Reynard Slim\n"
+        f"Package: {pkg}\n"
+        f"Name: {name}\n"
         f"Version: {version}\n"
         "Architecture: iphoneos-arm\n"
         "Depends: firmware (>= 12.0)\n"
-        "Conflicts: moe.bemly.reynard\n"
-        "Replaces: moe.bemly.reynard\n"
+        f"Conflicts: {conflicts}\n"
+        f"Replaces: {replaces}\n"
         "Section: Networking\n"
         "Priority: optional\n"
         "Maintainer: trungduc22 (Reynard iOS 12 Slim)\n"
         "Author: MCPEngu1 / Minh Ton / trungduc22\n"
         "Homepage: https://github.com/trungduc22/ReynardSlim-iOS12\n"
-        "Description: Reynard 0.23.1 iOS 12 Slim build tuned for smooth typing & 1 GB RAM stability "
-        "(WebGL/WebGPU/WebRTC/ServiceWorkers/PDF.js/ML/Telemetry/VP9 disabled; "
-        "60Hz input, reduced motion, SpiderMonkey JIT + HW H.264 + uBlock kept).\n"
+        f"Description: {desc}\n"
     )
     with open(control_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(content)
@@ -259,14 +383,21 @@ def build_reynard_slim(
     prefs_file: str,
     stage_dir: Optional[str] = None,
     compression: str = "xz",
+    variant: str = "smooth",
+    package_id: Optional[str] = None,
+    display_name: Optional[str] = None,
 ) -> None:
-    """Unpack upstream deb, apply Reynard Slim tuning/stripping, verify, and repack."""
+    """Unpack upstream deb, apply Reynard Slim/UltraLite tuning & stripping, verify, and repack."""
     if compression not in ("xz", "gzip"):
         raise ValueError(f"Unsupported compression {compression!r}; use 'xz' or 'gzip' (never 'zstd' for iOS 12)")
+    if variant not in VARIANT_DEFAULTS:
+        raise ValueError(f"Unsupported variant {variant!r}; use 'smooth' or 'ultralite'")
     if not os.path.isfile(upstream_deb):
         raise FileNotFoundError(f"Upstream .deb not found: {upstream_deb}")
     if not os.path.isfile(prefs_file):
         raise FileNotFoundError(f"Prefs JS file not found: {prefs_file}")
+
+    resolved_display_name = display_name or VARIANT_DEFAULTS[variant]["display_name"]
 
     with open(prefs_file, "r", encoding="utf-8") as f:
         slim_prefs_text = f.read()
@@ -297,6 +428,14 @@ def build_reynard_slim(
             raise FileNotFoundError(f"Missing Reynard Helper binary: {helper_bin}")
 
         gecko_fw = os.path.join(app_dir, "Frameworks", "GeckoView.framework")
+        removed_gv = strip_geckoview_bloat(gecko_fw)
+        chrome_manifest_path = os.path.join(gecko_fw, "Frameworks", "chrome.manifest")
+        removed_manifest_refs = sanitize_chrome_manifest(chrome_manifest_path)
+        print(
+            f"Stripped {len(removed_gv)} GeckoView bloat entries; "
+            f"pruned {removed_manifest_refs} chrome.manifest references"
+        )
+
         pref_dir = os.path.join(gecko_fw, "Frameworks", "defaults", "pref")
         mobile_js_path = os.path.join(pref_dir, "mobile.js")
         slim_js_path = os.path.join(pref_dir, "zz-reynard-slim-1gb.js")
@@ -314,13 +453,25 @@ def build_reynard_slim(
             code_resources_path,
             gecko_fw,
             [
+                "Frameworks/chrome.manifest",
                 "Frameworks/defaults/pref/mobile.js",
                 "Frameworks/defaults/pref/zz-reynard-slim-1gb.js",
             ],
+            removed_prefixes=removed_gv,
         )
 
-        update_app_info_plist(os.path.join(app_dir, "Info.plist"), version)
-        write_control_file(os.path.join(stage_dir, "DEBIAN", "control"), version)
+        update_app_info_plist(
+            os.path.join(app_dir, "Info.plist"),
+            version,
+            display_name=resolved_display_name,
+        )
+        write_control_file(
+            os.path.join(stage_dir, "DEBIAN", "control"),
+            version=version,
+            variant=variant,
+            package_id=package_id,
+            display_name=resolved_display_name,
+        )
         sanitize_postinst(os.path.join(stage_dir, "DEBIAN", "postinst"))
 
         macho_results = verify_macho_binaries(stage_dir)
@@ -350,7 +501,7 @@ def build_reynard_slim(
         print("=== Final dpkg-deb -I ===")
         subprocess.run(["dpkg-deb", "-I", out_deb], check=True)
         size_mb = os.path.getsize(out_deb) / (1024 * 1024)
-        print(f"REYNARD_SLIM_OK version={version} size={size_mb:.2f}MB out={out_deb}")
+        print(f"REYNARD_SLIM_OK variant={variant} version={version} size={size_mb:.2f}MB out={out_deb}")
     finally:
         if owned_temp:
             shutil.rmtree(stage_dir, ignore_errors=True)
@@ -358,7 +509,7 @@ def build_reynard_slim(
 
 def main() -> None:
     repo_root = Path(__file__).resolve().parent
-    parser = argparse.ArgumentParser(description="Build Reynard Slim .deb for iOS 12 (1 GB RAM)")
+    parser = argparse.ArgumentParser(description="Build Reynard Slim/UltraLite .deb for iOS 12 (1 GB RAM)")
     parser.add_argument(
         "--upstream-deb",
         default=str(repo_root / "upstream" / "Reynard-0.23.1-iOS12-upstream.deb"),
@@ -366,18 +517,34 @@ def main() -> None:
     )
     parser.add_argument(
         "--out-deb",
-        default=str(repo_root / "dist" / "Reynard-Slim-0.23.1-slim2-iOS12.deb"),
+        default=str(repo_root / "dist" / "Reynard-Slim-0.23.1-slim3-iOS12.deb"),
         help="Output .deb path",
     )
     parser.add_argument(
         "--version",
-        default="0.23.1-slim2",
+        default="0.23.1-slim3",
         help="Debian package and Info.plist CFBundleShortVersionString version",
     )
     parser.add_argument(
         "--prefs-file",
-        default=str(repo_root / "prefs" / "zz-reynard-slim-1gb.js"),
-        help="Path to Gecko slim prefs JS file",
+        default=None,
+        help="Path to Gecko prefs JS file (defaults based on --variant)",
+    )
+    parser.add_argument(
+        "--variant",
+        default="smooth",
+        choices=["smooth", "ultralite"],
+        help="Package variant: 'smooth' (with uBlock/extensions) or 'ultralite' (DNS ad-block RAM saver)",
+    )
+    parser.add_argument(
+        "--package-id",
+        default=None,
+        help="Optional Debian Package ID override",
+    )
+    parser.add_argument(
+        "--display-name",
+        default=None,
+        help="Optional app display name / Debian Name override",
     )
     parser.add_argument(
         "--stage-dir",
@@ -392,13 +559,23 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    prefs_file = args.prefs_file
+    if prefs_file is None:
+        default_name = (
+            "zz-reynard-ultralite-1gb.js" if args.variant == "ultralite" else "zz-reynard-slim-1gb.js"
+        )
+        prefs_file = str(repo_root / "prefs" / default_name)
+
     build_reynard_slim(
         upstream_deb=args.upstream_deb,
         out_deb=args.out_deb,
         version=args.version,
-        prefs_file=args.prefs_file,
+        prefs_file=prefs_file,
         stage_dir=args.stage_dir,
         compression=args.compression,
+        variant=args.variant,
+        package_id=args.package_id,
+        display_name=args.display_name,
     )
 
 
